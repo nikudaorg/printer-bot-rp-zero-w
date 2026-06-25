@@ -32,14 +32,17 @@ class PrintSettings:
     def is_default(self, paper: str = "A4") -> bool:
         return self == self.defaults(paper)
 
-    def summary(self, default_paper: str = "A4") -> str:
+    def summary(self, default_paper: str = "A4", lang: str = "en") -> str:
+        from .i18n import t
+
+        duplex_value = t(lang, "manual") if self.manual_duplex else t(lang, "off")
         parts = [
-            f"Copies: {self.copies}",
-            f"Duplex: {'manual' if self.manual_duplex else 'off'}",
-            f"Paper: {self.paper}",
-            f"Fit: {'on' if self.fit_to_page else 'off'}",
+            f"{t(lang, 'copies')}: {self.copies}",
+            f"{t(lang, 'duplex')}: {duplex_value}",
+            f"{t(lang, 'paper')}: {self.paper}",
+            f"{t(lang, 'fit')}: {t(lang, 'on') if self.fit_to_page else t(lang, 'off')}",
         ]
         prefix = ""
         if not self.is_default(default_paper):
-            prefix = "⚠️ Settings are different from the default ones.\n"
+            prefix = f"{t(lang, 'different_defaults')}\n"
         return prefix + "\n".join(parts)

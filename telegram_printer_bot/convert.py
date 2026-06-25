@@ -12,6 +12,8 @@ from PIL import Image
 from reportlab.lib.pagesizes import A4, LETTER
 from reportlab.pdfgen import canvas
 
+from .i18n import t
+
 
 @dataclass(frozen=True)
 class ConvertedDocument:
@@ -34,6 +36,7 @@ async def convert_to_pdf(
     work_dir: Path,
     paper: str,
     cloudconvert_api_key: str,
+    lang: str,
     status_cb,
 ) -> ConvertedDocument:
     suffix = source_path.suffix.lower()
@@ -57,12 +60,13 @@ async def convert_to_pdf(
             source_path,
             output_path,
             cloudconvert_api_key,
+            lang,
             status_cb,
         )
         return ConvertedDocument(output_path, original_name)
 
     mime, _ = mimetypes.guess_type(original_name)
-    raise UnsupportedFileError(f"Unsupported file type: {suffix or mime or 'unknown'}")
+    raise UnsupportedFileError(t(lang, "unsupported_type", kind=suffix or mime or "unknown"))
 
 
 def _image_to_pdf(source: Path, output: Path) -> None:
@@ -101,11 +105,12 @@ async def _docx_to_pdf_cloudconvert(
     source: Path,
     output: Path,
     api_key: str,
+    lang: str,
     status_cb,
 ) -> None:
     headers = {"Authorization": f"Bearer {api_key}"}
     async with httpx.AsyncClient(timeout=90) as client:
-        await status_cb("Uploading DOCX to CloudConvert...")
+        await status_cb(t(lang, "cloud_upload"))
         create = await client.post(
             "https://api.cloudconvert.com/v2/jobs",
             headers=headers,
@@ -141,17 +146,17 @@ async def _docx_to_pdf_cloudconvert(
             job = poll.json()["data"]
             status = job["status"]
             if status != previous_status:
-                await status_cb(f"CloudConvert status: {status}")
+                await status_cb(t(lang, "cloud_status", status=status))
                 previous_status = status
             if status == "finished":
                 break
             if status == "error":
-                raise RuntimeError("CloudConvert failed to convert the DOCX file.")
+                raise RuntimeError(t(lang, "cloud_failed"))
             await asyncio.sleep(3)
 
         export_task = next(task for task in job["tasks"] if task["name"] == "export-file")
         file_url = export_task["result"]["files"][0]["url"]
-        await status_cb("Downloading converted PDF...")
+        await status_cb(t(lang, "cloud_download"))
         async with client.stream("GET", file_url) as response:
             response.raise_for_status()
             with tempfile.NamedTemporaryFile(delete=False) as tmp:

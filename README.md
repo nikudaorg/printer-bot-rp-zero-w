@@ -34,6 +34,9 @@ On startup the bot registers these Telegram commands:
 
 Only the owner and explicitly added users can print.
 
+The bot chooses English or Russian from the Telegram user's `language_code`.
+Russian is used for `ru`; all other locales use English.
+
 ## systemd service
 
 Adjust paths in `telegram-printer-bot.service` if this repo is not deployed at `/home/pi/rp`,

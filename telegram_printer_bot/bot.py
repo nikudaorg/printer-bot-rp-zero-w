@@ -9,6 +9,7 @@ from pathlib import Path
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -22,13 +23,13 @@ from .config import Config, load_config
 from .convert import UnsupportedFileError, convert_to_pdf
 from .cups_print import (
     PrintFailure,
-    explain_printer_problem,
     job_failed,
     manual_duplex_passes,
     pdf_page_count,
     printer_available,
     submit_pdf,
 )
+from .i18n import language_for_user, t
 from .settings import PrintSettings
 from .storage import Storage
 
@@ -40,6 +41,7 @@ class PendingDocument:
     id: str
     user_id: int
     chat_id: int
+    lang: str
     source_path: Path
     pdf_path: Path
     original_name: str
@@ -58,20 +60,37 @@ class PrinterBot:
         self.config.work_dir.mkdir(parents=True, exist_ok=True)
 
     def build_application(self) -> Application:
-        app = Application.builder().token(self.config.telegram_bot_token).post_init(self.post_init).build()
+        app = (
+            Application.builder()
+            .token(self.config.telegram_bot_token)
+            .connect_timeout(30)
+            .read_timeout(30)
+            .write_timeout(30)
+            .pool_timeout(30)
+            .post_init(self.post_init)
+            .build()
+        )
         app.add_handler(CommandHandler("start", self.start))
         app.add_handler(CommandHandler("adduser", self.add_user))
         app.add_handler(CallbackQueryHandler(self.on_callback))
         app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, self.receive_file))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.receive_text))
+        app.add_error_handler(self.error_handler)
         return app
 
     async def post_init(self, app: Application) -> None:
         await app.bot.set_my_commands(
             [
-                BotCommand("start", "Show printer bot status"),
-                BotCommand("adduser", "Owner only: allow a Telegram user ID"),
+                BotCommand("start", t("en", "cmd_start")),
+                BotCommand("adduser", t("en", "cmd_adduser")),
             ]
+        )
+        await app.bot.set_my_commands(
+            [
+                BotCommand("start", t("ru", "cmd_start")),
+                BotCommand("adduser", t("ru", "cmd_adduser")),
+            ],
+            language_code="ru",
         )
 
     def _is_allowed(self, user_id: int) -> bool:
@@ -82,39 +101,45 @@ class PrinterBot:
         if user is None or not self._is_allowed(user.id):
             target = update.effective_message
             if target:
-                await target.reply_text("You do not have permission to use this printer bot.")
+                await self._reply_text(target, t(language_for_user(user), "not_allowed"))
             return True
         return False
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._reject_if_unauthorized(update):
             return
+        lang = language_for_user(update.effective_user)
         settings = self.storage.get_settings(update.effective_user.id)
-        await update.effective_message.reply_text(
-            "Send a PDF, image, text file, or DOCX to print.\n\n"
-            f"Current settings:\n{settings.summary(self.config.default_paper)}"
+        await self._reply_text(
+            update.effective_message,
+            t(lang, "start", settings=settings.summary(self.config.default_paper, lang)),
         )
 
     async def add_user(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
+        lang = language_for_user(user)
         if user is None or user.id != self.config.owner_id:
-            await update.effective_message.reply_text("Only the owner can add print users.")
+            await self._reply_text(update.effective_message, t(lang, "owner_only"))
             return
         if len(context.args) != 1 or not context.args[0].isdigit():
-            await update.effective_message.reply_text("Usage: /adduser <telegram_user_id>")
+            await self._reply_text(update.effective_message, t(lang, "adduser_usage"))
             return
         user_id = int(context.args[0])
         self.storage.allow_user(user_id)
-        await update.effective_message.reply_text(f"User {user_id} can now print.")
+        await self._reply_text(update.effective_message, t(lang, "user_added", user_id=user_id))
 
     async def receive_file(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._reject_if_unauthorized(update):
             return
 
         user = update.effective_user
+        lang = language_for_user(user)
         message = update.effective_message
         chat_id = message.chat_id
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+        except (NetworkError, TimedOut) as exc:
+            LOGGER.warning("telegram chat action failed: %s", exc)
 
         doc_id = uuid.uuid4().hex[:12]
         job_dir = self.config.work_dir / doc_id
@@ -122,16 +147,17 @@ class PrinterBot:
 
         telegram_file, original_name = await self._extract_file(update, context)
         if telegram_file is None:
-            await message.reply_text("Please send the image as a file or photo.")
+            await self._reply_text(message, t(lang, "send_image_as_file"))
             return
 
         source_path = job_dir / original_name
         await telegram_file.download_to_drive(source_path)
 
-        status_message = await message.reply_text("Preparing file...")
+        status_message = await self._reply_text(message, t(lang, "preparing_file"))
 
         async def status_cb(text: str) -> None:
-            await status_message.edit_text(text)
+            if status_message is not None:
+                await self._edit_text(status_message, text)
 
         settings = self.storage.get_settings(user.id)
         try:
@@ -141,16 +167,19 @@ class PrinterBot:
                 job_dir,
                 settings.paper,
                 self.config.cloudconvert_api_key,
+                lang,
                 status_cb,
             )
             page_count = pdf_page_count(converted.pdf_path)
         except UnsupportedFileError as exc:
-            await status_message.edit_text(str(exc))
+            if status_message is not None:
+                await self._edit_text(status_message, str(exc))
             shutil.rmtree(job_dir, ignore_errors=True)
             return
         except Exception as exc:
             LOGGER.exception("conversion failed")
-            await status_message.edit_text(f"Could not prepare the file: {exc}")
+            if status_message is not None:
+                await self._edit_text(status_message, t(lang, "could_not_prepare", error=exc))
             shutil.rmtree(job_dir, ignore_errors=True)
             return
 
@@ -158,6 +187,7 @@ class PrinterBot:
             id=doc_id,
             user_id=user.id,
             chat_id=chat_id,
+            lang=lang,
             source_path=source_path,
             pdf_path=converted.pdf_path,
             original_name=original_name,
@@ -165,10 +195,15 @@ class PrinterBot:
             page_count=page_count,
         )
         self.pending[doc_id] = pending
-        await status_message.edit_text(
-            self._document_summary(pending),
-            reply_markup=self._main_keyboard(doc_id),
-        )
+        if status_message is not None:
+            await self._edit_text(status_message, self._document_summary(pending), self._main_keyboard(doc_id, lang))
+        else:
+            await self._send_message(
+                context,
+                chat_id=chat_id,
+                text=self._document_summary(pending),
+                reply_markup=self._main_keyboard(doc_id, lang),
+            )
 
     async def _extract_file(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         message = update.effective_message
@@ -182,16 +217,16 @@ class PrinterBot:
     def _document_summary(self, pending: PendingDocument) -> str:
         return (
             f"{pending.original_name}\n"
-            f"Pages: {pending.page_count}\n\n"
-            f"{pending.settings.summary(self.config.default_paper)}"
+            f"{t(pending.lang, 'pages')}: {pending.page_count}\n\n"
+            f"{pending.settings.summary(self.config.default_paper, pending.lang)}"
         )
 
-    def _main_keyboard(self, doc_id: str) -> InlineKeyboardMarkup:
+    def _main_keyboard(self, doc_id: str, lang: str) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("Print", callback_data=f"print:{doc_id}")],
-                [InlineKeyboardButton("Settings", callback_data=f"settings:{doc_id}")],
-                [InlineKeyboardButton("Cancel", callback_data=f"cancel:{doc_id}")],
+                [InlineKeyboardButton(t(lang, "print"), callback_data=f"print:{doc_id}")],
+                [InlineKeyboardButton(t(lang, "settings"), callback_data=f"settings:{doc_id}")],
+                [InlineKeyboardButton(t(lang, "cancel"), callback_data=f"cancel:{doc_id}")],
             ]
         )
 
@@ -200,35 +235,53 @@ class PrinterBot:
         paper_next = "Letter" if settings.paper.upper() == "A4" else "A4"
         return InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("Print", callback_data=f"print:{pending.id}")],
+                [InlineKeyboardButton(t(pending.lang, "print"), callback_data=f"print:{pending.id}")],
                 [
-                    InlineKeyboardButton("- Copies", callback_data=f"copies:-:{pending.id}"),
+                    InlineKeyboardButton(t(pending.lang, "minus_copies"), callback_data=f"copies:-:{pending.id}"),
                     InlineKeyboardButton(f"{settings.copies}", callback_data=f"noop:{pending.id}"),
-                    InlineKeyboardButton("+ Copies", callback_data=f"copies:+:{pending.id}"),
+                    InlineKeyboardButton(t(pending.lang, "plus_copies"), callback_data=f"copies:+:{pending.id}"),
                 ],
                 [
                     InlineKeyboardButton(
-                        f"Manual duplex: {'on' if settings.manual_duplex else 'off'}",
+                        t(
+                            pending.lang,
+                            "manual_duplex",
+                            state=t(pending.lang, "on") if settings.manual_duplex else t(pending.lang, "off"),
+                        ),
                         callback_data=f"toggle:duplex:{pending.id}",
                     )
                 ],
                 [
                     InlineKeyboardButton(
-                        f"Fit to page: {'on' if settings.fit_to_page else 'off'}",
+                        t(
+                            pending.lang,
+                            "fit_to_page",
+                            state=t(pending.lang, "on") if settings.fit_to_page else t(pending.lang, "off"),
+                        ),
                         callback_data=f"toggle:fit:{pending.id}",
                     )
                 ],
-                [InlineKeyboardButton(f"Paper: {settings.paper} -> {paper_next}", callback_data=f"paper:{pending.id}")],
-                [InlineKeyboardButton("Reset to defaults", callback_data=f"defaults:{pending.id}")],
-                [InlineKeyboardButton("Back", callback_data=f"back:{pending.id}")],
+                [
+                    InlineKeyboardButton(
+                        t(pending.lang, "paper_next", paper=settings.paper, next_paper=paper_next),
+                        callback_data=f"paper:{pending.id}",
+                    )
+                ],
+                [InlineKeyboardButton(t(pending.lang, "reset_defaults"), callback_data=f"defaults:{pending.id}")],
+                [InlineKeyboardButton(t(pending.lang, "back"), callback_data=f"back:{pending.id}")],
             ]
         )
 
     async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
-        await query.answer()
+        try:
+            await query.answer()
+        except BadRequest as exc:
+            LOGGER.info("callback query could not be answered: %s", exc)
+        except (NetworkError, TimedOut) as exc:
+            LOGGER.warning("callback query answer failed: %s", exc)
         if query.from_user is None or not self._is_allowed(query.from_user.id):
-            await query.edit_message_text("You do not have permission to use this printer bot.")
+            await self._query_edit(query, t(language_for_user(query.from_user), "not_allowed"))
             return
 
         parts = query.data.split(":")
@@ -236,31 +289,25 @@ class PrinterBot:
         doc_id = parts[-1]
         pending = self.pending.get(doc_id)
         if pending is None:
-            await query.edit_message_text("This print request is no longer available. Send the file again.")
+            await self._query_edit(query, t(language_for_user(query.from_user), "request_missing"))
             return
 
         if action == "noop":
             return
         if action == "cancel":
             self._discard(doc_id)
-            await query.edit_message_text("Canceled.")
+            await self._query_edit(query, t(pending.lang, "canceled"))
             return
         if action == "back":
-            await query.edit_message_text(self._document_summary(pending), reply_markup=self._main_keyboard(doc_id))
+            await self._query_edit(query, self._document_summary(pending), self._main_keyboard(doc_id, pending.lang))
             return
         if action == "settings":
-            await query.edit_message_text(
-                self._document_summary(pending),
-                reply_markup=self._settings_keyboard(pending),
-            )
+            await self._query_edit(query, self._document_summary(pending), self._settings_keyboard(pending))
             return
         if action == "defaults":
             pending.settings = PrintSettings.defaults(self.config.default_paper)
             self.storage.save_settings(pending.user_id, pending.settings)
-            await query.edit_message_text(
-                self._document_summary(pending),
-                reply_markup=self._settings_keyboard(pending),
-            )
+            await self._query_edit(query, self._document_summary(pending), self._settings_keyboard(pending))
             return
         if action == "copies":
             delta = 1 if parts[1] == "+" else -1
@@ -271,10 +318,7 @@ class PrinterBot:
                 fit_to_page=pending.settings.fit_to_page,
             )
             self.storage.save_settings(pending.user_id, pending.settings)
-            await query.edit_message_text(
-                self._document_summary(pending),
-                reply_markup=self._settings_keyboard(pending),
-            )
+            await self._query_edit(query, self._document_summary(pending), self._settings_keyboard(pending))
             return
         if action == "toggle":
             field = parts[1]
@@ -293,10 +337,7 @@ class PrinterBot:
                     fit_to_page=not pending.settings.fit_to_page,
                 )
             self.storage.save_settings(pending.user_id, pending.settings)
-            await query.edit_message_text(
-                self._document_summary(pending),
-                reply_markup=self._settings_keyboard(pending),
-            )
+            await self._query_edit(query, self._document_summary(pending), self._settings_keyboard(pending))
             return
         if action == "paper":
             pending.settings = PrintSettings(
@@ -306,10 +347,7 @@ class PrinterBot:
                 fit_to_page=pending.settings.fit_to_page,
             )
             self.storage.save_settings(pending.user_id, pending.settings)
-            await query.edit_message_text(
-                self._document_summary(pending),
-                reply_markup=self._settings_keyboard(pending),
-            )
+            await self._query_edit(query, self._document_summary(pending), self._settings_keyboard(pending))
             return
         if action == "print":
             await self._start_print(query, context, pending)
@@ -322,14 +360,15 @@ class PrinterBot:
             return
         if action == "retrypage":
             self.waiting_retry_page[query.from_user.id] = doc_id
-            await query.message.reply_text("Write the last page that was already printed.")
+            await self._reply_text(query.message, t(pending.lang, "write_last_page"))
             return
 
     async def _start_print(self, query, context: ContextTypes.DEFAULT_TYPE, pending: PendingDocument) -> None:
         available, status = printer_available(self.config.printer_name)
         if not available:
-            await query.edit_message_text(
-                f"{explain_printer_problem(status)} Turn it on, then press Retry.",
+            await self._query_edit(
+                query,
+                t(pending.lang, "turn_on_retry", problem=self._printer_problem(status, pending.lang)),
                 reply_markup=self._retry_cancel_keyboard(pending.id, "print"),
             )
             return
@@ -350,8 +389,9 @@ class PrinterBot:
     async def _print_duplex_second_pass(self, query, context: ContextTypes.DEFAULT_TYPE, pending: PendingDocument) -> None:
         available, status = printer_available(self.config.printer_name)
         if not available:
-            await query.edit_message_text(
-                f"{explain_printer_problem(status)} Turn it on, then press Retry.",
+            await self._query_edit(
+                query,
+                t(pending.lang, "turn_on_retry", problem=self._printer_problem(status, pending.lang)),
                 reply_markup=self._retry_cancel_keyboard(pending.id, "duplex2"),
             )
             return
@@ -370,8 +410,9 @@ class PrinterBot:
     ) -> None:
         available, status = printer_available(self.config.printer_name)
         if not available:
-            await query.edit_message_text(
-                f"{explain_printer_problem(status)} Turn it on, then press Retry.",
+            await self._query_edit(
+                query,
+                t(pending.lang, "turn_on_retry", problem=self._printer_problem(status, pending.lang)),
                 reply_markup=self._retry_cancel_keyboard(pending.id, "retry"),
             )
             return
@@ -385,40 +426,34 @@ class PrinterBot:
                 pages,
             )
         except PrintFailure as exc:
-            await query.edit_message_text(
-                self._failure_text(str(exc)),
-                reply_markup=self._failure_keyboard(pending.id),
-            )
+            await self._query_edit(query, self._failure_text(str(exc), pending.lang), self._failure_keyboard(pending.id, pending.lang))
             return
 
-        await query.edit_message_text(f"Submitted to printer: {submitted.job_id}")
+        await self._query_edit(query, t(pending.lang, "submitted", job_id=submitted.job_id))
         failed, details = await self._watch_job(submitted.job_id)
         if failed:
-            await context.bot.send_message(
+            await self._send_message(
+                context,
                 chat_id=pending.chat_id,
-                text=self._failure_text(details or "The printer reported a failure."),
-                reply_markup=self._failure_keyboard(pending.id),
+                text=self._failure_text(details or t(pending.lang, "printer_failure"), pending.lang),
+                reply_markup=self._failure_keyboard(pending.id, pending.lang),
             )
             return
 
         if after_first_duplex:
-            await context.bot.send_message(
+            await self._send_message(
+                context,
                 chat_id=pending.chat_id,
-                text=(
-                    "First side is printed.\n\n"
-                    "Take the whole output stack exactly as it came out. Put it back into the input tray "
-                    "with the printed side facing down and the top edge entering the printer first. "
-                    "The bot will now print the back sides in reverse order."
-                ),
+                text=t(pending.lang, "duplex_first_done"),
                 reply_markup=InlineKeyboardMarkup(
                     [
-                        [InlineKeyboardButton("Proceed with second side", callback_data=f"duplex2:{pending.id}")],
-                        [InlineKeyboardButton("Cancel", callback_data=f"cancel:{pending.id}")],
+                        [InlineKeyboardButton(t(pending.lang, "duplex_second"), callback_data=f"duplex2:{pending.id}")],
+                        [InlineKeyboardButton(t(pending.lang, "cancel"), callback_data=f"cancel:{pending.id}")],
                     ]
                 ),
             )
         else:
-            await context.bot.send_message(chat_id=pending.chat_id, text="Print job finished or left the active CUPS queue.")
+            await self._send_message(context, chat_id=pending.chat_id, text=t(pending.lang, "finished"))
             self._discard(pending.id)
 
     async def _watch_job(self, job_id: str) -> tuple[bool, str | None]:
@@ -432,50 +467,53 @@ class PrinterBot:
         return False, None
 
     def _retry_cancel_keyboard(self, doc_id: str, retry_action: str) -> InlineKeyboardMarkup:
+        pending = self.pending.get(doc_id)
+        lang = pending.lang if pending else "en"
         return InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("Retry", callback_data=f"{retry_action}:{doc_id}")],
-                [InlineKeyboardButton("Cancel", callback_data=f"cancel:{doc_id}")],
+                [InlineKeyboardButton(t(lang, "retry"), callback_data=f"{retry_action}:{doc_id}")],
+                [InlineKeyboardButton(t(lang, "cancel"), callback_data=f"cancel:{doc_id}")],
             ]
         )
 
-    def _failure_keyboard(self, doc_id: str) -> InlineKeyboardMarkup:
+    def _failure_keyboard(self, doc_id: str, lang: str) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("Retry", callback_data=f"retry:{doc_id}")],
-                [InlineKeyboardButton("Retry from specific page", callback_data=f"retrypage:{doc_id}")],
-                [InlineKeyboardButton("Cancel", callback_data=f"cancel:{doc_id}")],
+                [InlineKeyboardButton(t(lang, "retry"), callback_data=f"retry:{doc_id}")],
+                [InlineKeyboardButton(t(lang, "retry_page"), callback_data=f"retrypage:{doc_id}")],
+                [InlineKeyboardButton(t(lang, "cancel"), callback_data=f"cancel:{doc_id}")],
             ]
         )
 
-    def _failure_text(self, details: str) -> str:
-        inferred = explain_printer_problem(details)
-        if inferred.startswith("The printer appears"):
-            return f"Print job failed.\n\n{details}"
-        return f"Print job failed: {inferred}\n\n{details}"
+    def _failure_text(self, details: str, lang: str) -> str:
+        problem = self._printer_problem(details, lang)
+        if problem in {t(lang, "problem_off"), t(lang, "problem_unavailable")}:
+            return t(lang, "job_failed", details=details)
+        return t(lang, "job_failed_problem", problem=problem, details=details)
 
     async def receive_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._reject_if_unauthorized(update):
             return
         user_id = update.effective_user.id
+        lang = language_for_user(update.effective_user)
         doc_id = self.waiting_retry_page.pop(user_id, None)
         if doc_id is None:
-            await update.effective_message.reply_text("Send a file to print.")
+            await self._reply_text(update.effective_message, t(lang, "send_file"))
             return
         pending = self.pending.get(doc_id)
         if pending is None:
-            await update.effective_message.reply_text("This print request is no longer available.")
+            await self._reply_text(update.effective_message, t(lang, "request_missing"))
             return
         try:
             last_printed = int(update.effective_message.text.strip())
         except ValueError:
             self.waiting_retry_page[user_id] = doc_id
-            await update.effective_message.reply_text("Please send a page number.")
+            await self._reply_text(update.effective_message, t(pending.lang, "send_page_number"))
             return
 
         pages = self._remaining_pages_after(pending, last_printed)
         if not pages:
-            await update.effective_message.reply_text("There are no remaining pages after that page number.")
+            await self._reply_text(update.effective_message, t(pending.lang, "no_remaining_pages"))
             return
         pending.active_pages = pages
         fake_query = _MessageQuery(update.effective_message)
@@ -493,6 +531,64 @@ class PrinterBot:
             return active
         return active[active.index(normalized) + 1 :]
 
+    def _printer_problem(self, status_text: str | None, lang: str) -> str:
+        if not status_text:
+            return t(lang, "problem_off")
+        lowered = status_text.lower()
+        if "media-empty" in lowered or "out of paper" in lowered or ("paper" in lowered and "empty" in lowered):
+            return t(lang, "problem_paper")
+        if "toner" in lowered:
+            return t(lang, "problem_toner")
+        if "door" in lowered or "cover" in lowered:
+            return t(lang, "problem_cover")
+        if "jam" in lowered:
+            return t(lang, "problem_jam")
+        return t(lang, "problem_unavailable")
+
+    async def _reply_text(self, message, text: str, reply_markup=None):
+        try:
+            return await message.reply_text(text, reply_markup=reply_markup)
+        except (NetworkError, TimedOut) as exc:
+            LOGGER.warning("telegram reply failed: %s", exc)
+            return None
+
+    async def _edit_text(self, message, text: str, reply_markup=None) -> bool:
+        try:
+            await message.edit_text(text, reply_markup=reply_markup)
+            return True
+        except BadRequest as exc:
+            LOGGER.info("telegram edit rejected: %s", exc)
+            return False
+        except (NetworkError, TimedOut) as exc:
+            LOGGER.warning("telegram edit failed: %s", exc)
+            return False
+
+    async def _query_edit(self, query, text: str, reply_markup=None) -> bool:
+        try:
+            await query.edit_message_text(text, reply_markup=reply_markup)
+            return True
+        except BadRequest as exc:
+            LOGGER.info("telegram callback edit rejected: %s", exc)
+            return False
+        except (NetworkError, TimedOut) as exc:
+            LOGGER.warning("telegram callback edit failed: %s", exc)
+            return False
+
+    async def _send_message(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, reply_markup=None) -> bool:
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+            return True
+        except (NetworkError, TimedOut) as exc:
+            LOGGER.warning("telegram send_message failed: %s", exc)
+            return False
+
+    async def error_handler(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        error = context.error
+        if isinstance(error, (NetworkError, TimedOut, BadRequest)):
+            LOGGER.warning("telegram update failed: %s", error)
+            return
+        LOGGER.exception("unhandled telegram update error", exc_info=error)
+
     def _discard(self, doc_id: str) -> None:
         pending = self.pending.pop(doc_id, None)
         if pending:
@@ -504,7 +600,10 @@ class _MessageQuery:
         self.message = message
 
     async def edit_message_text(self, text: str, reply_markup=None) -> None:
-        await self.message.reply_text(text, reply_markup=reply_markup)
+        try:
+            await self.message.reply_text(text, reply_markup=reply_markup)
+        except (NetworkError, TimedOut) as exc:
+            LOGGER.warning("telegram retry-page reply failed: %s", exc)
 
 
 def _safe_name(name: str) -> str:
