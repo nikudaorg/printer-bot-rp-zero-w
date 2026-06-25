@@ -1,0 +1,1 @@
+"""Telegram printer bot package."""

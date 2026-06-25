@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram Printer Bot
+After=network-online.target cups.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/home/pi/rp
+EnvironmentFile=/home/pi/rp/.env
+ExecStart=/home/pi/rp/.venv/bin/python -m telegram_printer_bot
+Restart=always
+RestartSec=5
+User=pi
+Group=lp
+
+[Install]
+WantedBy=multi-user.target
