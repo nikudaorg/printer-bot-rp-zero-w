@@ -72,6 +72,10 @@ def printer_available(printer_name: str) -> tuple[bool, str | None]:
                 return False, "The printer USB device is not visible to the Raspberry Pi."
             return False, visible_text or uri_text or text
         if configured_uri not in visible_text:
+            usb = _run(["lsusb"], timeout=5)
+            usb_text = (usb.stdout + usb.stderr).lower()
+            if "hewlett" not in usb_text and " hp " not in f" {usb_text} " and "03f0:" not in usb_text:
+                return False, "The printer USB device is not visible to the Raspberry Pi."
             return False, "The printer USB device is not visible to CUPS."
     return True, text
 
