@@ -29,7 +29,15 @@ class SubmittedJob:
 
 
 def _run(args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, text=True, capture_output=True, timeout=timeout, check=False)
+    try:
+        return subprocess.run(args, text=True, capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            args=args,
+            returncode=124,
+            stdout=exc.stdout or "",
+            stderr=f"Command timed out after {timeout}s: {' '.join(args)}",
+        )
 
 
 def printer_available(printer_name: str) -> tuple[bool, str | None]:
@@ -55,10 +63,16 @@ def printer_available(printer_name: str) -> tuple[bool, str | None]:
     match = re.search(r":\s*(\S+)", uri_text)
     if match and match.group(1).startswith("usb://"):
         configured_uri = unquote(match.group(1)).split("?", 1)[0].lower()
-        visible = _run(["lpinfo", "-v"])
-        visible_text = unquote(visible.stdout).lower()
+        visible = _run(["lpinfo", "-v"], timeout=8)
+        visible_text = unquote((visible.stdout + visible.stderr)).lower()
+        if visible.returncode == 124:
+            usb = _run(["lsusb"], timeout=5)
+            usb_text = (usb.stdout + usb.stderr).lower()
+            if "hewlett" not in usb_text and " hp " not in f" {usb_text} " and "03f0:" not in usb_text:
+                return False, "The printer USB device is not visible to the Raspberry Pi."
+            return False, visible_text or uri_text or text
         if configured_uri not in visible_text:
-            return False, uri_text or text
+            return False, "The printer USB device is not visible to CUPS."
     return True, text
 
 

@@ -537,6 +537,8 @@ class PrinterBot:
         lowered = status_text.lower()
         if "media-empty" in lowered or "out of paper" in lowered or ("paper" in lowered and "empty" in lowered):
             return t(lang, "problem_paper")
+        if "usb device is not visible" in lowered or "cannot see the printer over usb" in lowered:
+            return t(lang, "problem_usb")
         if "toner" in lowered:
             return t(lang, "problem_toner")
         if "door" in lowered or "cover" in lowered:
